@@ -8,7 +8,8 @@
  *    is the unused text "Pokitaru Purple" (Blargian Red's id + 2), which Text_ById answers with
  *    "Showroom Silver"; its icon colour goes in the Ship Shack's paint colour table's spare row.
  *    The silver itself is assets/level_NN/textures/ship_paint_17.png.
- * 2. Blargian Red (paint 0) is the game's own, free (its skill-point requirement made 0).
+ * 2. Blargian Red (paint 0) is the game's own, free (its skill-point requirement made 0), and so is
+ *    the Split Nose, so the showroom ship can swap to the standard nose and back.
  * 3. A new game starts with the showroom Star Explorer: the ship word gets Split Nose 0x1, Hi-Lift
  *    Wings 0x4, Triple Boost Acceleration Engine 0x10, Fusion Laser Cannons 0x40, Mega-Mine Launcher
  *    0x100, Multi-Torpedo Launcher 0x800 and paint 17, right after New Game's reset (the default
@@ -24,11 +25,11 @@
 #include "openrac/openrac_mod.h"
 #include "openrac/games/rac2.h"
 
-OPENRAC_MOD_DEFINE("rac2-showroom-star-explorer", "0.5.0")
+OPENRAC_MOD_DEFINE("rac2-showroom-star-explorer", "0.5.3")
 
 /* Per disc: matched in each disc's code against v1.01. Blargian Red's text id differs on each disc
  * (the Ship Shack's colour table, level 24: 0x30BF, 0x2F55, 0xFE2; Orxon Green is id + 1 and the
- * unused Pokitaru Purple id + 2). g_vendorUi is level 24's (its list builder clears 0x760 bytes there). */
+ * unused Pokitaru Purple id + 2). g_vendorUi and the two tables are level 24's, from its code. */
 typedef struct disc_addrs {
     uint32_t map;          /* s32 current level */
     uint32_t ship;         /* u32 ship word: parts, weapons, paint (bits 16-20) */
@@ -36,11 +37,13 @@ typedef struct disc_addrs {
     uint32_t paint_loaded; /* s32 paint loaded (-1 none) */
     uint32_t text_red;     /* Blargian Red's name */
     uint32_t vendor_ui;    /* g_vendorUi in level 24 */
+    uint32_t skill_table;  /* level 24: the shop's skill-point column */
+    uint32_t icon_table;   /* level 24: the paint icons' colours */
 } disc_addrs;
 
-static const disc_addrs DISC_NTSC  = {0x1A79F0u, 0x1A7AF0u, 0x152C18u, 0x152C30u, 0x30BF, 0x22F0C0u};
-static const disc_addrs DISC_NTSC2 = {0x1A79F8u, 0x1A7AF8u, 0x152C18u, 0x152C30u, 0x2F55, 0x22F040u};
-static const disc_addrs DISC_PAL   = {0x1A7A78u, 0x1A7B78u, 0x152C98u, 0x152CB0u, 0x0FE2, 0x22F0C0u};
+static const disc_addrs DISC_NTSC  = {0x1A79F0u, 0x1A7AF0u, 0x152C18u, 0x152C30u, 0x30BF, 0x22F0C0u, 0x2A1538u, 0x28E1F0u};
+static const disc_addrs DISC_NTSC2 = {0x1A79F8u, 0x1A7AF8u, 0x152C18u, 0x152C30u, 0x2F55, 0x22F040u, 0x2A1578u, 0x28E1F0u};
+static const disc_addrs DISC_PAL   = {0x1A7A78u, 0x1A7B78u, 0x152C98u, 0x152CB0u, 0x0FE2, 0x22F0C0u, 0x2A12F8u, 0x28DF70u};
 static const disc_addrs* g_disc = &DISC_NTSC;
 
 #define TEXT_SILVER (g_disc->text_red + 2)
@@ -64,10 +67,7 @@ static openrac_rac2_Text_ById g_text_original;
 static openrac_rac2_Vendor_Preview g_preview_original;
 static uint32_t g_text_slot; /* the port's text slot holding the name */
 
-static int32_t g_last_map = -2;
 static int g_new_game_done;
-static int g_icon_done;
-static unsigned g_icon_tries;
 
 static const char NAME[] = "Showroom Silver";
 
@@ -142,49 +142,37 @@ static void vendor_preview(void) {
     g_preview_original();
 }
 
-/* The shop's skill-point column (36 rows; row 19 is Blargian Red, needing 3). */
-static const int32_t SKILL_ROWS[36] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18,
-                                       26, 3, 3, 3, 29, 15, 3, 10, 25, 29, 10, 15, 25, 15, 29, 3, 19, 19};
-
-static void free_the_red(void) {
-    uint32_t a;
-    int found = 0;
-    for (a = 0x100000u; a + sizeof SKILL_ROWS <= 0x2000000u; a += 4) {
-        const int32_t* p = (const int32_t*)(g_api->memory + a);
-        int k, match = 1;
-        if (p[17] != 18 || p[18] != 26) continue;
-        for (k = 0; k < 36 && match; k++) match = k == 19 ? p[k] == 3 || p[k] == 0 : p[k] == SKILL_ROWS[k];
-        if (match) {
-            wr32(a + 19 * 4, 0);
-            found++;
-        }
-    }
-    say(found ? "Blargian Red needs no skill points in the Ship Shack"
-              : "the Ship Shack's paint table was not found");
-}
-
-/* The Ship Shack's paint icons are one grey picture tinted per paint from a table in the level's
- * code: 17 {text id, colour} pairs (Blargian Red, colour 0x00152056, then Orxon Green 0x0012461F),
- * one spare pair {0, 0} that ends it, then another table (first id 1). Silver's colour goes in the
- * spare pair; the lookup then reads on into the next table, whose small ids no paint has, and stops
- * at its own end. */
+/* Level 24's data, at fixed places on each disc (disc_addrs), patched each tick in the Ship Shack
+ * while they hold the game's values (a level load brings them back):
+ * - the shop's skill-point column (36 rows, the one the list builder reads): row 18, the Split Nose
+ *   (nose value 1), needs 26 and row 19, Blargian Red, 3; both made 0, so a showroom ship can swap
+ *   to the standard nose and back for the usual 5 raritanium (row 17, the Scoop Nose, 18, and
+ *   rows 20-21, 3 each, confirm it is the table).
+ * - the paint icons' colours: 17 {text id, colour} pairs (Blargian Red 0x00152056, then Orxon Green,
+ *   id + 1, 0x0012461F), one spare pair {0, 0} that ends it, then another table (first id 1).
+ *   Silver's colour goes in the spare pair; the lookup then reads on into the next table, whose
+ *   small ids no paint has, and stops at its own end. */
 #define ICON_RED    0x00152056u
 #define ICON_SILVER 0x007A7670u /* R 0x70, G 0x76, B 0x7A */
 
-static int silver_icon(int quiet) {
-    uint32_t a;
-    int found = 0;
-    for (a = 0x100000u; a + 18 * 8 + 4 <= 0x2000000u; a += 4) {
-        const uint32_t* p = (const uint32_t*)(g_api->memory + a);
-        if (p[0] != g_disc->text_red || p[1] != ICON_RED || p[2] != p[0] + 1 || p[3] != 0x0012461Fu) continue;
-        if ((p[34] != 0 && p[34] != TEXT_SILVER) || p[36] != 1) continue;
-        wr32(a + 17 * 8, TEXT_SILVER);
-        wr32(a + 17 * 8 + 4, ICON_SILVER);
-        found++;
+static void ship_shack_tables(void) {
+    uint32_t t = g_disc->skill_table, c = g_disc->icon_table;
+    if (rd32(t + 17 * 4) == 18 && rd32(t + 20 * 4) == 3 && rd32(t + 21 * 4) == 3) {
+        if (rd32(t + 18 * 4) == 26) {
+            wr32(t + 18 * 4, 0);
+            say("the Split Nose needs no skill points in the Ship Shack");
+        }
+        if (rd32(t + 19 * 4) == 3) {
+            wr32(t + 19 * 4, 0);
+            say("Blargian Red needs no skill points in the Ship Shack");
+        }
     }
-    if (found) say("Showroom Silver's Ship Shack icon is silver");
-    else if (!quiet) say("the Ship Shack's paint icon colours were not found yet");
-    return found;
+    if (rd32(c) == g_disc->text_red && rd32(c + 4) == ICON_RED && rd32(c + 8) == g_disc->text_red + 1 &&
+        rd32(c + 12) == 0x0012461Fu && rd32(c + 17 * 8) == 0 && rd32(c + 18 * 8) == 1) {
+        wr32(c + 17 * 8 + 4, ICON_SILVER);
+        wr32(c + 17 * 8, TEXT_SILVER);
+        say("Showroom Silver's Ship Shack icon is silver");
+    }
 }
 
 /* --- each tick ---------------------------------------------------------------------------- */
@@ -206,17 +194,7 @@ static void check(void) {
         g_new_game_done = 0;
     }
 
-    if (map != g_last_map) {
-        g_last_map = map;
-        if (in_ship_shack()) free_the_red();
-        g_icon_done = 0;
-        g_icon_tries = 0;
-    }
-    /* The colour table is in the level's code: try until it is there (every second, at most a minute). */
-    if (!g_icon_done && g_icon_tries < 3600 && in_ship_shack()) {
-        if (g_icon_tries % 60 == 0) g_icon_done = silver_icon(g_icon_tries != 0);
-        g_icon_tries++;
-    }
+    if (in_ship_shack()) ship_shack_tables();
 }
 
 static void on_frame(void* user) { (void)user; check(); }
